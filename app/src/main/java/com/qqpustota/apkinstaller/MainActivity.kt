@@ -420,7 +420,7 @@ private fun copyUriToFile(uri: Uri, target: File): File {
                 val entry = entries.nextElement()
                 if (entry.isDirectory || !entry.name.lowercase(Locale.ROOT).endsWith(".apk")) continue
                 require(output.size < MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
-                val target = File(directory, "part_${output.size}.apk")
+                val target = File(directory, "part_${output.size}_${safeName(File(entry.name).name)}")
                 zip.getInputStream(entry).use { input ->
                     FileOutputStream(target).use { out ->
                         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
