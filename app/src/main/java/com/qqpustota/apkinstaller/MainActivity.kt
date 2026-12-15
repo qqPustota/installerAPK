@@ -38,6 +38,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 data class PackageFile(val name: String, val uri: Uri, val size: Long, val extension: String, val folderPath: String)
@@ -293,11 +294,27 @@ class MainActivity : ComponentActivity() {
                     appInfo.sourceDir = apk.absolutePath
                     appInfo.publicSourceDir = apk.absolutePath
                 }
-                ApkPart(apk, info.packageName, info.splitNames?.firstOrNull(), apk.name)
+                val signerDigests = readSignerDigests(apk)
+                ApkPart(
+                    apk,
+                    info.packageName,
+                    info.splitNames?.firstOrNull(),
+                    apk.name,
+                    if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong(),
+                    signerDigests
+                )
             }
             val packageNames = inspected.map { it.packageName }.distinct()
             require(packageNames.size == 1) {
                 "Архив содержит APK разных приложений. Установите каждый пакет отдельно."
+            }
+            val versions = inspected.map { it.versionCode }.distinct()
+            require(versions.size == 1) {
+                "APK-компоненты имеют разные версии приложения. Архив собран некорректно."
+            }
+            val signerSets = inspected.map { it.signerDigests }.filter { it.isNotEmpty() }.distinct()
+            require(signerSets.size <= 1) {
+                "Цифровые подписи APK-компонентов не совпадают. Установка отменена."
             }
             val baseApks = inspected.filter { it.splitName.isNullOrBlank() }
             require(baseApks.size == 1) {
@@ -348,6 +365,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun readSignerDigests(apk: File): Set<String> {
+        val info = if (Build.VERSION.SDK_INT >= 28) {
+            packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_SIGNATURES)
+        } ?: throw IllegalArgumentException("Не удалось прочитать подпись ${apk.name}.")
+        val signatures = if (Build.VERSION.SDK_INT >= 28) {
+            info.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+        return signatures?.map { signature ->
+            MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+                .joinToString("") { byte -> "%02x".format(byte) }
+        }?.toSet().orEmpty()
+    }
     private fun selectCompatibleApks(base: ApkPart, splits: List<ApkPart>): List<ApkPart> {
     fun descriptor(part: ApkPart): String =
         "${part.splitName.orEmpty()} ${part.sourceName}".lowercase(Locale.ROOT)
@@ -401,7 +436,7 @@ class MainActivity : ComponentActivity() {
     return listOf(base) + compatible
 }
 
-private fun copyUriToFile(uri: Uri, target: File): File {
+    private fun copyUriToFile(uri: Uri, target: File): File {
         contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(target).use { output -> input.copyTo(output) }
         } ?: throw IllegalArgumentException("Не удалось прочитать выбранный файл.")
@@ -458,7 +493,9 @@ private data class ApkPart(
     val file: File,
     val packageName: String,
     val splitName: String?,
-    val sourceName: String = file.name
+    val sourceName: String = file.name,
+    val versionCode: Long,
+    val signerDigests: Set<String>
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
