@@ -6,7 +6,6 @@ import android.os.Bundle
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -42,6 +42,8 @@ class MainActivity : ComponentActivity() {
     private var packageFiles by mutableStateOf<List<PackageFile>>(emptyList())
     private var message by mutableStateOf("Выберите папку, чтобы найти установочные файлы")
     private var installing by mutableStateOf(false)
+    private var scanning by mutableStateOf(false)
+    private var scanJob: Job? = null
 
     private val treePicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -51,23 +53,38 @@ class MainActivity : ComponentActivity() {
                 )
             }
             selectedTree = uri
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_TREE, uri.toString()).apply()
             scan(uri)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val savedTree = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_TREE, null)?.let(Uri::parse)
+        selectedTree = savedTree
         setContent {
             MaterialTheme(colorScheme = dynamicColorScheme()) {
                 InstallerScreen(
                     files = packageFiles,
                     status = message,
-                    busy = installing,
+                    busy = installing || scanning,
                     onChooseFolder = { treePicker.launch(null) },
                     onRefresh = { selectedTree?.let(::scan) },
                     onInstall = ::install
                 )
             }
+        }
+        savedTree?.let(::scan)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val completed = getSharedPreferences(InstallStatusReceiver.PREFS, MODE_PRIVATE)
+            .getString(InstallStatusReceiver.KEY_RESULT, null)
+        if (!completed.isNullOrBlank()) {
+            message = completed
+            getSharedPreferences(InstallStatusReceiver.PREFS, MODE_PRIVATE).edit()
+                .remove(InstallStatusReceiver.KEY_RESULT).apply()
         }
     }
 
@@ -76,13 +93,31 @@ class MainActivity : ComponentActivity() {
         else lightColorScheme(primary = androidx.compose.ui.graphics.Color(0xFF6750A4))
 
     private fun scan(tree: Uri) {
+        scanJob?.cancel()
+        scanning = true
         message = "Поиск пакетов…"
+        scanJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { scanFiles(tree) } }
+            scanning = false
+            result.onSuccess { found ->
+                packageFiles = found
+                message = if (found.isEmpty()) "Поддерживаемые файлы не найдены" else "Найдено пакетов: ${found.size}"
+            }.onFailure {
+                message = "Не удалось просканировать папку: ${it.localizedMessage ?: "ошибка доступа"}"
+            }
+        }
+    }
+
+    private fun scanFiles(tree: Uri): List<PackageFile> {
         val found = mutableListOf<PackageFile>()
+        var visited = 0
         fun walk(dir: DocumentFile, depth: Int) {
-            if (depth > 12) return
+            if (depth > MAX_SCAN_DEPTH || visited >= MAX_SCANNED_ITEMS) return
             dir.listFiles().forEach { file ->
-                if (file.isDirectory) walk(file, depth + 1)
-                else {
+                if (++visited > MAX_SCANNED_ITEMS) return
+                if (file.isDirectory) {
+                    walk(file, depth + 1)
+                } else {
                     val ext = file.name?.substringAfterLast('.', "")?.lowercase(Locale.ROOT) ?: ""
                     if (ext in SUPPORTED_EXTENSIONS) {
                         found += PackageFile(file.name ?: "Без имени", file.uri, file.length(), ext)
@@ -90,14 +125,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        runCatching { DocumentFile.fromTreeUri(this, tree)?.let { walk(it, 0) } }
-            .onFailure { message = "Не удалось просканировать папку: ${it.localizedMessage}" }
-        packageFiles = found.sortedBy { it.name.lowercase(Locale.ROOT) }
-        message = if (found.isEmpty()) "Поддерживаемые файлы не найдены" else "Найдено пакетов: ${found.size}"
+        val root = DocumentFile.fromTreeUri(this, tree)
+            ?: throw IllegalStateException("Не удалось открыть выбранную папку")
+        walk(root, 0)
+        return found.sortedBy { it.name.lowercase(Locale.ROOT) }
     }
 
     private fun install(file: PackageFile) {
-        if (installing) return
+        if (installing || scanning) return
         if (!packageManager.canRequestPackageInstalls()) {
             message = "Разрешите установку неизвестных приложений для APK Installer и повторите попытку"
             runCatching {
@@ -109,16 +144,14 @@ class MainActivity : ComponentActivity() {
         }
 
         installing = true
-        message = "Подготовка пакета…"
+        message = "Проверка и подготовка пакета…"
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { installPackage(file) }
-            }
+            val result = withContext(Dispatchers.IO) { runCatching { installPackage(file) } }
             installing = false
             result.onSuccess { count ->
-                message = "Пакет передан системному установщику ($count APK). Подтвердите установку."
+                message = "Подготовлено APK-компонентов: $count. Ожидается подтверждение Android."
             }.onFailure {
-                message = "Ошибка установки: ${it.message ?: "неизвестная ошибка"}"
+                message = "Не удалось подготовить установку: ${it.message ?: "неизвестная ошибка"}"
             }
         }
     }
@@ -127,7 +160,7 @@ class MainActivity : ComponentActivity() {
         val tempDir = File(cacheDir, "install_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             val apkFiles = if (file.extension == "apk") {
-                listOf(copyUriToFile(file.uri, File(tempDir, safeName(file.name))))
+                listOf(copyUriToFile(file.uri, File(tempDir, "selected.apk")))
             } else {
                 extractApks(file.uri, tempDir)
             }
@@ -153,6 +186,10 @@ class MainActivity : ComponentActivity() {
             require(baseApks.size == 1) {
                 "Не удалось однозначно определить основной APK (base). Архив неполный или имеет неподдерживаемую структуру."
             }
+            val splitNames = inspected.filterNot { it.splitName.isNullOrBlank() }.map { it.splitName!! }
+            require(splitNames.distinct().size == splitNames.size) {
+                "В архиве обнаружены повторяющиеся split-компоненты APK."
+            }
 
             val ordered = baseApks + inspected.filterNot { it.splitName.isNullOrBlank() }
             val installer = packageManager.packageInstaller
@@ -164,7 +201,7 @@ class MainActivity : ComponentActivity() {
             val sessionId = installer.createSession(params)
             try {
                 installer.openSession(sessionId).use { session ->
-                    ordered.forEachIndexed { index, part ->
+                    ordered.forEach { part ->
                         val entryName = if (part.splitName.isNullOrBlank()) "base.apk" else safeName(part.splitName) + ".apk"
                         part.file.inputStream().use { input ->
                             session.openWrite(entryName, 0, part.file.length()).use { output ->
@@ -178,9 +215,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
                         if (android.os.Build.VERSION.SDK_INT >= 31) android.app.PendingIntent.FLAG_MUTABLE else 0
-                    val pending = android.app.PendingIntent.getBroadcast(
-                        this, sessionId, callbackIntent, flags
-                    )
+                    val pending = android.app.PendingIntent.getBroadcast(this, sessionId, callbackIntent, flags)
                     session.commit(pending.intentSender)
                 }
             } catch (error: Throwable) {
@@ -233,9 +268,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun safeName(value: String): String =
-        value.replace(Regex("[^A-Za-z0-9_.-]"), "_").take(100).ifBlank { "package" }
+        value.replace(Regex("[^A-Za-z0-9_.-]"), "_").take(100).ifBlank { "split" }
 
     companion object {
+        private const val PREFS = "installer_preferences"
+        private const val KEY_TREE = "selected_tree_uri"
+        private const val MAX_SCAN_DEPTH = 12
+        private const val MAX_SCANNED_ITEMS = 10000
         private val SUPPORTED_EXTENSIONS = setOf("apk", "xapk", "apkm", "apks", "apkx")
         private const val MAX_APK_COUNT = 100
         private const val MAX_EXTRACTED_BYTES = 2L * 1024L * 1024L * 1024L
