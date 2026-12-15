@@ -1,29 +1,25 @@
 # APK Installer
 
-Android application for discovering and installing Android application packages.
+Android-приложение для поиска и установки Android-пакетов в общей памяти устройства.
 
-## Implemented package handling
-- **APK** — staged directly into an Android PackageInstaller session.
-- **XAPK / APKM / APKS** — ZIP container is inspected, embedded APK files are extracted, package IDs are checked, and base + split APKs are submitted in one install session.
-- **APKX** — treated as a ZIP-based bundle when it contains APK entries. APKX is not a single universally standardized Android package format, so unsupported internal layouts are reported rather than guessed.
+## Поддерживаемые форматы
+- **APK** — установка одного APK.
+- **XAPK / APKM / APKS** — обработка ZIP-контейнера, извлечение APK-компонентов и установка base + split в одной сессии.
+- **APKX** — обработка ZIP-совместимых файлов, содержащих APK. Внутренние схемы APKX не стандартизированы, поэтому совместимость зависит от содержимого.
 
-## Current app features
-- Material 3 / Jetpack Compose interface
-- User-selected folder access via Android Storage Access Framework
-- Recursive scan for supported extensions
-- Search and file-size display
-- Android unknown-app install permission check and Settings handoff
-- PackageInstaller session creation, split staging, commit, and result callback
-- Validation for missing base APK, mixed package IDs, invalid APKs, excessive APK counts, and oversized extracted archives
+## Поиск файлов
+- Кнопка сканирования всей доступной общей памяти.
+- На Android 11+ приложение запрашивает специальное системное разрешение «Доступ ко всем файлам».
+- Проверяются доступные внутренние и съёмные общие хранилища.
+- Дополнительно остаётся выбор конкретной папки через системный SAF-проводник.
+- Сканирование рекурсивное; поддерживаются поиск по имени и отображение размера.
 
-## Android installation behavior
-The app does not silently install software. Android displays its own confirmation/verification UI, and the user must approve the installation. The app must be allowed to request installs in Android settings.
+## Ограничения Android
+- Приложение пытается пройти и по каталогам Android/data и Android/obb, но современные версии Android блокируют обычным приложениям доступ к ним. Разрешение «Доступ ко всем файлам» не снимает это ограничение. Обход защиты или root не используются.
+- Установка не выполняется скрытно: финальное подтверждение и проверка установки выполняются Android.
+- Парольные архивы не поддерживаются и не запрашиваются.
+- APKX поддерживается только если файл является ZIP-совместимым контейнером с APK-компонентами.
+- Пакеты с нестандартной структурой, повреждённые или неполные архивы будут отклоняться.
 
-## Current limitations
-- XAPK OBB expansion data is not yet copied into Android/obb.
-- Encrypted archives and proprietary/non-ZIP bundle layouts are not supported.
-- APKX support depends on its actual contents.
-- Folder discovery is limited to folders the user explicitly grants through the system document picker; Android does not grant unrestricted storage access by default.
-
-## Build
-The GitHub Actions workflow builds the debug APK with JDK 17, Gradle 8.9, and Android SDK platform 35.
+## Сборка
+GitHub Actions собирает debug APK с JDK 17, Gradle 8.9 и Android SDK platform 35.
