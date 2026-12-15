@@ -301,7 +301,8 @@ class MainActivity : ComponentActivity() {
                     info.splitNames?.firstOrNull(),
                     apk.name,
                     if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong(),
-                    signerDigests
+                    signerDigests,
+                    info.applicationInfo?.minSdkVersion ?: 1
                 )
             }
             val packageNames = inspected.map { it.packageName }.distinct()
@@ -315,6 +316,13 @@ class MainActivity : ComponentActivity() {
             val signerSets = inspected.map { it.signerDigests }.filter { it.isNotEmpty() }.distinct()
             require(signerSets.size <= 1) {
                 "Цифровые подписи APK-компонентов не совпадают. Установка отменена."
+            }
+            require(inspected.first { it.splitName.isNullOrBlank() }.signerDigests.isNotEmpty()) {
+                "Не удалось проверить цифровую подпись основного APK."
+            }
+            val minSdk = inspected.maxOf { it.minSdkVersion }
+            require(Build.VERSION.SDK_INT >= minSdk) {
+                "Приложению требуется Android API $minSdk, а на устройстве API ${Build.VERSION.SDK_INT}."
             }
             val baseApks = inspected.filter { it.splitName.isNullOrBlank() }
             require(baseApks.size == 1) {
@@ -495,7 +503,8 @@ private data class ApkPart(
     val splitName: String?,
     val sourceName: String = file.name,
     val versionCode: Long,
-    val signerDigests: Set<String>
+    val signerDigests: Set<String>,
+    val minSdkVersion: Int
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
