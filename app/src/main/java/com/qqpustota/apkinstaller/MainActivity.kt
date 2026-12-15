@@ -3,7 +3,6 @@ package com.qqpustota.apkinstaller
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import.provider.DocumentsContract
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.InstallMobile
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
 
     private fun install(file: PackageFile) {
         if (file.extension != "apk") {
-            message = "Этот формат требует распаковки split-пакета. Обработка архивов будет добавлена следующим этапом."
+            message = "Архивный пакет обнаружен. Поддержка распаковки и установки split-компонентов ещё не подключена."
             return
         }
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun InstallerScreen(
     files: List<PackageFile>,
@@ -109,7 +110,7 @@ private fun InstallerScreen(
         topBar = {
             TopAppBar(
                 title = { Text("APK Installer") },
-                actions = { IconButton(onClick = onRefresh) { Icon(Icons.Default.Search, "Обновить список") } }
+                actions = { IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, "Обновить список") } }
             )
         }
     ) { padding ->
