@@ -177,7 +177,7 @@ class MainActivity : ComponentActivity() {
                     appInfo.sourceDir = apk.absolutePath
                     appInfo.publicSourceDir = apk.absolutePath
                 }
-                ApkPart(apk, info.packageName, info.splitName)
+                ApkPart(apk, info.packageName, info.splitNames?.firstOrNull())
             }
             val packageNames = inspected.map { it.packageName }.distinct()
             require(packageNames.size == 1) {
