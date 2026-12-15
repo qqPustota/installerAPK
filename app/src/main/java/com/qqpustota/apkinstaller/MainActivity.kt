@@ -27,6 +27,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
@@ -39,7 +40,7 @@ import java.io.FileOutputStream
 import java.util.Locale
 import java.util.zip.ZipFile
 
-data class PackageFile(val name: String, val uri: Uri, val size: Long, val extension: String)
+data class PackageFile(val name: String, val uri: Uri, val size: Long, val extension: String, val folderPath: String)
 
 class MainActivity : ComponentActivity() {
     private var selectedTree by mutableStateOf<Uri?>(null)
@@ -192,7 +193,7 @@ class MainActivity : ComponentActivity() {
                 } else if (child.isFile) {
                     val ext = child.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
                     if (ext in SUPPORTED_EXTENSIONS) {
-                        found += PackageFile(child.name, Uri.fromFile(child), child.length(), ext)
+                        found += PackageFile(child.name, Uri.fromFile(child), child.length(), ext, child.parentFile?.absolutePath ?: "/")
                     }
                 }
             }
@@ -220,7 +221,7 @@ class MainActivity : ComponentActivity() {
     private fun scanFiles(tree: Uri): List<PackageFile> {
         val found = mutableListOf<PackageFile>()
         var visited = 0
-        fun walk(dir: DocumentFile, depth: Int) {
+        fun walk(dir: DocumentFile, depth: Int, relativePath: String) {
             if (depth > MAX_SCAN_DEPTH || visited >= MAX_SCANNED_ITEMS) return
             dir.listFiles().forEach { file ->
                 if (++visited > MAX_SCANNED_ITEMS) return
@@ -230,19 +231,19 @@ class MainActivity : ComponentActivity() {
                             (file.name.equals("data", ignoreCase = true) ||
                              file.name.equals("obb", ignoreCase = true))
                     if (!isRestrictedAndroidFolder) {
-                        walk(file, depth + 1)
+                        walk(file, depth + 1, "$relativePath/${file.name ?: "Папка"}")
                     }
                 } else {
                     val ext = file.name?.substringAfterLast('.', "")?.lowercase(Locale.ROOT) ?: ""
                     if (ext in SUPPORTED_EXTENSIONS) {
-                        found += PackageFile(file.name ?: "Без имени", file.uri, file.length(), ext)
+                        found += PackageFile(file.name ?: "Без имени", file.uri, file.length(), ext, relativePath)
                     }
                 }
             }
         }
         val root = DocumentFile.fromTreeUri(this, tree)
             ?: throw IllegalStateException("Не удалось открыть выбранную папку")
-        walk(root, 0)
+        walk(root, 0, root.name ?: "Выбранная папка")
         return found.sortedBy { it.name.lowercase(Locale.ROOT) }
     }
 
@@ -466,6 +467,7 @@ private fun InstallerScreen(
                                 Column(Modifier.weight(1f)) {
                                     Text(file.name, style = MaterialTheme.typography.titleSmall, maxLines = 2)
                                     Text("${file.extension.uppercase(Locale.ROOT)} • ${formatSize(file.size)}", style = MaterialTheme.typography.bodySmall)
+                                    Text(file.folderPath, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 TextButton(onClick = { onInstall(file) }, enabled = !busy) { Text("Установить") }
                             }
