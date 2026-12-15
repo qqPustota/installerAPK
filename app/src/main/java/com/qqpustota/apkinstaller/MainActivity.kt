@@ -7,7 +7,6 @@ import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
 import android.Manifest
-import android.content.pm.PackageManager as AndroidPackageManager
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.provider.Settings
@@ -109,7 +108,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
-            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == AndroidPackageManager.PERMISSION_GRANTED
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
 
     private fun requestBroadStorageAccess() {
