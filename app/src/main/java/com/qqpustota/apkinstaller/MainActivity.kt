@@ -3,6 +3,11 @@ package com.qqpustota.apkinstaller
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Build
+import android.os.Environment
+import android.os.storage.StorageManager
+import android.Manifest
+import android.content.pm.PackageManager as AndroidPackageManager
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.provider.Settings
@@ -44,6 +49,7 @@ class MainActivity : ComponentActivity() {
     private var installing by mutableStateOf(false)
     private var scanning by mutableStateOf(false)
     private var scanJob: Job? = null
+    private var pendingBroadScan = false
 
     private val treePicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -69,7 +75,8 @@ class MainActivity : ComponentActivity() {
                     status = message,
                     busy = installing || scanning,
                     onChooseFolder = { treePicker.launch(null) },
-                    onRefresh = { selectedTree?.let(::scan) },
+                    onScanAll = ::requestBroadStorageAccess,
+                    onRefresh = { if (hasBroadStorageAccess()) scanAllStorage() else selectedTree?.let(::scan) },
                     onInstall = ::install
                 )
             }
@@ -79,6 +86,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (pendingBroadScan) {
+            pendingBroadScan = false
+            if (hasBroadStorageAccess()) scanAllStorage()
+            else message = "Доступ ко всей общей памяти не предоставлен. Можно выбрать отдельную папку."
+        }
         val completed = getSharedPreferences(InstallStatusReceiver.PREFS, MODE_PRIVATE)
             .getString(InstallStatusReceiver.KEY_RESULT, null)
         if (!completed.isNullOrBlank()) {
@@ -91,6 +103,100 @@ class MainActivity : ComponentActivity() {
     private fun dynamicColorScheme(): ColorScheme =
         if (android.os.Build.VERSION.SDK_INT >= 31) dynamicLightColorScheme(this)
         else lightColorScheme(primary = androidx.compose.ui.graphics.Color(0xFF6750A4))
+
+
+    private fun hasBroadStorageAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == AndroidPackageManager.PERMISSION_GRANTED
+        }
+
+    private fun requestBroadStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            pendingBroadScan = true
+            message = "Нужно разрешить доступ ко всем файлам в настройках Android"
+            runCatching {
+                startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:$packageName")
+                })
+            }.onFailure {
+                runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                    .onFailure { message = "Android не открыл настройки доступа: \${it.localizedMessage}" }
+            }
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != AndroidPackageManager.PERMISSION_GRANTED) {
+            storagePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+        } else {
+            scanAllStorage()
+        }
+    }
+
+    private val storagePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) scanAllStorage()
+            else message = "Разрешение на чтение общей памяти не предоставлено"
+        }
+
+    private fun scanAllStorage() {
+        if (!hasBroadStorageAccess()) {
+            message = "Нет разрешения на чтение всей доступной общей памяти"
+            return
+        }
+        scanJob?.cancel()
+        scanning = true
+        message = "Сканирование доступной общей памяти…"
+        scanJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { scanAllFiles() } }
+            scanning = false
+            result.onSuccess { found ->
+                packageFiles = found
+                message = if (found.isEmpty()) {
+                    "Пакеты не найдены. Android может скрывать Android/data и Android/obb."
+                } else {
+                    "Найдено пакетов: \${found.size}. Закрытые Android/data и Android/obb могут быть недоступны."
+                }
+            }.onFailure {
+                message = "Ошибка сканирования памяти: \${it.localizedMessage ?: "нет доступа"}"
+            }
+        }
+    }
+
+    private fun scanAllFiles(): List<PackageFile> {
+        val roots = linkedSetOf<File>()
+        roots += Environment.getExternalStorageDirectory()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val storageManager = getSystemService(StorageManager::class.java)
+            storageManager.storageVolumes.forEach { volume ->
+                runCatching { volume.directory }.getOrNull()?.let { roots += it }
+            }
+        }
+        val found = mutableListOf<PackageFile>()
+        val visitedPaths = HashSet<String>()
+        var visited = 0
+
+        fun walk(dir: File, depth: Int) {
+            if (depth > MAX_SCAN_DEPTH || visited >= MAX_SCANNED_ITEMS) return
+            val canonical = runCatching { dir.canonicalPath }.getOrNull() ?: return
+            if (!visitedPaths.add(canonical)) return
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+            for (child in children) {
+                if (++visited > MAX_SCANNED_ITEMS) return
+                if (child.isDirectory) {
+                    // Android/data and Android/obb are intentionally attempted too;
+                    // Android itself may deny listing them on recent releases.
+                    walk(child, depth + 1)
+                } else if (child.isFile) {
+                    val ext = child.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    if (ext in SUPPORTED_EXTENSIONS) {
+                        found += PackageFile(child.name, Uri.fromFile(child), child.length(), ext)
+                    }
+                }
+            }
+        }
+        roots.filter { it.exists() && it.isDirectory }.forEach { walk(it, 0) }
+        return found.distinctBy { it.uri.toString() }.sortedBy { it.name.lowercase(Locale.ROOT) }
+    }
 
     private fun scan(tree: Uri) {
         scanJob?.cancel()
@@ -274,8 +380,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val PREFS = "installer_preferences"
         private const val KEY_TREE = "selected_tree_uri"
-        private const val MAX_SCAN_DEPTH = 12
-        private const val MAX_SCANNED_ITEMS = 10000
+        private const val MAX_SCAN_DEPTH = 32
+        private const val MAX_SCANNED_ITEMS = 100000
         private val SUPPORTED_EXTENSIONS = setOf("apk", "xapk", "apkm", "apks", "apkx")
         private const val MAX_APK_COUNT = 100
         private const val MAX_EXTRACTED_BYTES = 2L * 1024L * 1024L * 1024L
@@ -291,6 +397,7 @@ private fun InstallerScreen(
     status: String,
     busy: Boolean,
     onChooseFolder: () -> Unit,
+    onScanAll: () -> Unit,
     onRefresh: () -> Unit,
     onInstall: (PackageFile) -> Unit
 ) {
@@ -309,11 +416,16 @@ private fun InstallerScreen(
             Text("Установочные пакеты", style = MaterialTheme.typography.headlineSmall)
             Text("APK, XAPK, APKM, APKS и APKX", style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(16.dp))
-            FilledTonalButton(onClick = onChooseFolder, modifier = Modifier.fillMaxWidth(), enabled = !busy) {
+            Button(onClick = onScanAll, modifier = Modifier.fillMaxWidth(), enabled = !busy) {
                 Icon(Icons.Default.FolderOpen, null)
                 Spacer(Modifier.width(8.dp))
-                Text("Выбрать папку для сканирования")
+                Text("Сканировать всю доступную память")
             }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = onChooseFolder, modifier = Modifier.fillMaxWidth(), enabled = !busy) {
+                Text("Выбрать отдельную папку")
+            }
+            Text("Android/data и Android/obb проверяются, если система разрешает доступ.", style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
