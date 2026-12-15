@@ -293,7 +293,7 @@ class MainActivity : ComponentActivity() {
                     appInfo.sourceDir = apk.absolutePath
                     appInfo.publicSourceDir = apk.absolutePath
                 }
-                ApkPart(apk, info.packageName, info.splitNames?.firstOrNull())
+                ApkPart(apk, info.packageName, info.splitNames?.firstOrNull(), apk.name)
             }
             val packageNames = inspected.map { it.packageName }.distinct()
             require(packageNames.size == 1) {
@@ -308,7 +308,10 @@ class MainActivity : ComponentActivity() {
                 "В архиве обнаружены повторяющиеся split-компоненты APK."
             }
 
-            val ordered = baseApks + inspected.filterNot { it.splitName.isNullOrBlank() }
+            val ordered = selectCompatibleApks(
+                baseApks.single(),
+                inspected.filterNot { it.splitName.isNullOrBlank() }
+            )
             val installer = packageManager.packageInstaller
             val totalBytes = ordered.sumOf { it.file.length() }
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -345,7 +348,60 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun copyUriToFile(uri: Uri, target: File): File {
+    private fun selectCompatibleApks(base: ApkPart, splits: List<ApkPart>): List<ApkPart> {
+    fun descriptor(part: ApkPart): String =
+        "${part.splitName.orEmpty()} ${part.sourceName}".lowercase(Locale.ROOT)
+
+    val abiTokens = linkedMapOf(
+        "arm64_v8a" to "arm64-v8a",
+        "armeabi_v7a" to "armeabi-v7a",
+        "armeabi" to "armeabi",
+        "x86_64" to "x86_64",
+        "x86" to "x86"
+    )
+    val abiRegex = Regex("(?<![a-z0-9])(arm64[-_]v8a|armeabi[-_]v7a|armeabi|x86_64|x86)(?![a-z0-9])")
+    fun abiOf(part: ApkPart): String? {
+        val token = abiRegex.find(descriptor(part))?.groupValues?.getOrNull(1)
+            ?.replace('-', '_') ?: return null
+        return abiTokens[token]
+    }
+
+    val densityValues = linkedMapOf(
+        "ldpi" to 120, "mdpi" to 160, "tvdpi" to 213, "hdpi" to 240,
+        "xhdpi" to 320, "xxhdpi" to 480, "xxxhdpi" to 640
+    )
+    val densityRegex = Regex("(?<![a-z0-9])(xxxhdpi|xxhdpi|xhdpi|tvdpi|hdpi|mdpi|ldpi)(?![a-z0-9])")
+    fun densityOf(part: ApkPart): Int? =
+        densityRegex.find(descriptor(part))?.groupValues?.getOrNull(1)?.let(densityValues::get)
+
+    val abiSplits = splits.filter { abiOf(it) != null }
+    val selectedAbi = if (abiSplits.isEmpty()) null else {
+        val available = abiSplits.mapNotNull(::abiOf).toSet()
+        Build.SUPPORTED_ABIS.firstOrNull { it in available }
+            ?: throw IllegalArgumentException(
+                "В архиве есть APK для архитектур ${available.joinToString()}, " +
+                    "но они не подходят устройству (${Build.SUPPORTED_ABIS.joinToString()})."
+            )
+    }
+
+    val densitySplits = splits.filter { densityOf(it) != null }
+    val selectedDensity = if (densitySplits.isEmpty()) null else {
+        val targetDpi = resources.displayMetrics.densityDpi.coerceAtLeast(1)
+        densitySplits.mapNotNull(::densityOf).distinct()
+            .minByOrNull { kotlin.math.abs(kotlin.math.ln(it.toDouble() / targetDpi.toDouble())) }
+            ?: throw IllegalArgumentException("Не удалось подобрать APK-компонент для плотности экрана.")
+    }
+
+    val compatible = splits.filter { part ->
+        val abi = abiOf(part)
+        val density = densityOf(part)
+        (abi == null || abi == selectedAbi) &&
+            (density == null || density == selectedDensity)
+    }
+    return listOf(base) + compatible
+}
+
+private fun copyUriToFile(uri: Uri, target: File): File {
         contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(target).use { output -> input.copyTo(output) }
         } ?: throw IllegalArgumentException("Не удалось прочитать выбранный файл.")
@@ -398,7 +454,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class ApkPart(val file: File, val packageName: String, val splitName: String?)
+private data class ApkPart(
+    val file: File,
+    val packageName: String,
+    val splitName: String?,
+    val sourceName: String = file.name
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
