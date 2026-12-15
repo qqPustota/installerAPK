@@ -225,7 +225,13 @@ class MainActivity : ComponentActivity() {
             dir.listFiles().forEach { file ->
                 if (++visited > MAX_SCANNED_ITEMS) return
                 if (file.isDirectory) {
-                    walk(file, depth + 1)
+                    val isRestrictedAndroidFolder =
+                        dir.name.equals("Android", ignoreCase = true) &&
+                            (file.name.equals("data", ignoreCase = true) ||
+                             file.name.equals("obb", ignoreCase = true))
+                    if (!isRestrictedAndroidFolder) {
+                        walk(file, depth + 1)
+                    }
                 } else {
                     val ext = file.name?.substringAfterLast('.', "")?.lowercase(Locale.ROOT) ?: ""
                     if (ext in SUPPORTED_EXTENSIONS) {
