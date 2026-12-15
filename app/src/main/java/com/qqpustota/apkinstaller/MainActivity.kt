@@ -151,12 +151,12 @@ class MainActivity : ComponentActivity() {
             result.onSuccess { found ->
                 packageFiles = found
                 message = if (found.isEmpty()) {
-                    "Пакеты не найдены. Android может скрывать Android/data и Android/obb."
+                    "Пакеты не найдены. Папки Android/data и Android/obb пропускаются."
                 } else {
-                    "Найдено пакетов: \${found.size}. Закрытые Android/data и Android/obb могут быть недоступны."
+                    "Найдено пакетов: ${found.size}. Android/data и Android/obb не сканируются."
                 }
             }.onFailure {
-                message = "Ошибка сканирования памяти: \${it.localizedMessage ?: "нет доступа"}"
+                message = "Ошибка сканирования памяти: ${it.localizedMessage ?: "нет доступа"}"
             }
         }
     }
@@ -182,9 +182,13 @@ class MainActivity : ComponentActivity() {
             for (child in children) {
                 if (++visited > MAX_SCANNED_ITEMS) return
                 if (child.isDirectory) {
-                    // Android/data and Android/obb are intentionally attempted too;
-                    // Android itself may deny listing them on recent releases.
-                    walk(child, depth + 1)
+                    val isRestrictedAndroidFolder =
+                        dir.name.equals("Android", ignoreCase = true) &&
+                            (child.name.equals("data", ignoreCase = true) ||
+                             child.name.equals("obb", ignoreCase = true))
+                    if (!isRestrictedAndroidFolder) {
+                        walk(child, depth + 1)
+                    }
                 } else if (child.isFile) {
                     val ext = child.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
                     if (ext in SUPPORTED_EXTENSIONS) {
@@ -424,7 +428,7 @@ private fun InstallerScreen(
             OutlinedButton(onClick = onChooseFolder, modifier = Modifier.fillMaxWidth(), enabled = !busy) {
                 Text("Выбрать отдельную папку")
             }
-            Text("Android/data и Android/obb проверяются, если система разрешает доступ.", style = MaterialTheme.typography.bodySmall)
+            Text("Внимание: папки Android/data и Android/obb не сканируются и полностью пропускаются из-за ограничений Android.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
