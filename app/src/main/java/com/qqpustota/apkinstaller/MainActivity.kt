@@ -298,7 +298,7 @@ class MainActivity : ComponentActivity() {
                 ApkPart(
                     apk,
                     info.packageName,
-                    info.splitNames?.firstOrNull(),
+                    info.applicationInfo?.splitName ?: info.splitNames?.firstOrNull(),
                     apk.name,
                     if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong(),
                     signerDigests,
