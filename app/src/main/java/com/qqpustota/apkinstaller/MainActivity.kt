@@ -291,9 +291,9 @@ class MainActivity : ComponentActivity() {
             // хотя это полноценные APK. Сначала определяем базовый APK, а для split-компонентов
             // используем имя split из манифеста или стандартное имя файла config.*.
             val parsedInfos = apkFiles.associateWith { apk ->
-                val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA or
-                    if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
-                    else @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+                val signingFlag = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+                    else PackageManager.GET_SIGNATURES
+                val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA or signingFlag
                 packageManager.getPackageArchiveInfo(apk.absolutePath, flags)
             }
             fun sourceName(apk: File): String = apk.name.substringAfter("__", apk.name)
