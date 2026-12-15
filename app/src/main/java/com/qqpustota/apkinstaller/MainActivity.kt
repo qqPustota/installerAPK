@@ -173,10 +173,11 @@ class MainActivity : ComponentActivity() {
             val inspected = apkFiles.map { apk ->
                 val info = packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_ACTIVITIES)
                     ?: throw IllegalArgumentException("Файл ${apk.name} не является корректным APK.")
-                val appInfo = info.applicationInfo
-                appInfo.sourceDir = apk.absolutePath
-                appInfo.publicSourceDir = apk.absolutePath
-                ApkPart(apk, info.packageName, appInfo.splitName)
+                info.applicationInfo?.let { appInfo ->
+                    appInfo.sourceDir = apk.absolutePath
+                    appInfo.publicSourceDir = apk.absolutePath
+                }
+                ApkPart(apk, info.packageName, info.splitName)
             }
             val packageNames = inspected.map { it.packageName }.distinct()
             require(packageNames.size == 1) {
