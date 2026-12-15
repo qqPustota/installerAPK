@@ -287,22 +287,57 @@ class MainActivity : ComponentActivity() {
             }
             require(apkFiles.size <= MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
 
+            // Некоторые прошивки Android не возвращают PackageInfo для отдельных split APK,
+            // хотя это полноценные APK. Сначала определяем базовый APK, а для split-компонентов
+            // используем имя split из манифеста или стандартное имя файла config.*.
+            val parsedInfos = apkFiles.associateWith { apk ->
+                val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA or
+                    if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+                    else @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+                packageManager.getPackageArchiveInfo(apk.absolutePath, flags)
+            }
+            fun sourceName(apk: File): String = apk.name.substringAfter("__", apk.name)
+            val baseEntry = parsedInfos.entries.firstOrNull { (apk, info) ->
+                info != null && info.splitNames.isNullOrEmpty() && inferSplitName(sourceName(apk)) == null
+            } ?: throw IllegalArgumentException(
+                "Не удалось прочитать основной APK. Проверьте, что архив содержит исходный base APK."
+            )
+            val baseFile = baseEntry.key
+            val baseInfo = baseEntry.value!!
+            val baseVersion = if (Build.VERSION.SDK_INT >= 28) baseInfo.longVersionCode else baseInfo.versionCode.toLong()
+            val baseSignerDigests = readSignerDigests(baseFile)
+            val baseMinSdk = baseInfo.applicationInfo?.minSdkVersion ?: 1
+
             val inspected = apkFiles.map { apk ->
-                val info = packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_ACTIVITIES)
-                    ?: throw IllegalArgumentException("Файл ${apk.name} не является корректным APK.")
-                info.applicationInfo?.let { appInfo ->
-                    appInfo.sourceDir = apk.absolutePath
-                    appInfo.publicSourceDir = apk.absolutePath
+                val info = parsedInfos[apk]
+                val isBase = apk == baseFile
+                val originalName = sourceName(apk)
+                val splitName = if (isBase) null else
+                    info?.splitNames?.firstOrNull() ?: inferSplitName(originalName)
+                require(isBase || !splitName.isNullOrBlank()) {
+                    "Не удалось определить тип APK-компонента «$originalName». Файл не похож на base или split APK."
                 }
-                val signerDigests = readSignerDigests(apk)
+                if (!isBase && info != null) {
+                    require(info.packageName == baseInfo.packageName) {
+                        "Компонент «$originalName» относится к другому приложению."
+                    }
+                    val partVersion = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+                    require(partVersion == baseVersion) {
+                        "Компонент «$originalName» имеет другую версию приложения."
+                    }
+                    val partSigners = runCatching { readSignerDigests(apk) }.getOrDefault(emptySet())
+                    require(partSigners.isEmpty() || partSigners == baseSignerDigests) {
+                        "Цифровая подпись компонента «$originalName» не совпадает с основной."
+                    }
+                }
                 ApkPart(
                     apk,
-                    info.packageName,
-                    info.splitNames?.firstOrNull(),
-                    apk.name,
-                    if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong(),
-                    signerDigests,
-                    info.applicationInfo?.minSdkVersion ?: 1
+                    baseInfo.packageName,
+                    splitName,
+                    originalName,
+                    baseVersion,
+                    if (isBase) baseSignerDigests else emptySet(),
+                    baseMinSdk
                 )
             }
             val packageNames = inspected.map { it.packageName }.distinct()
@@ -463,7 +498,7 @@ class MainActivity : ComponentActivity() {
                 val entry = entries.nextElement()
                 if (entry.isDirectory || !entry.name.lowercase(Locale.ROOT).endsWith(".apk")) continue
                 require(output.size < MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
-                val target = File(directory, "part_${output.size}_${safeName(File(entry.name).name)}")
+                val target = File(directory, "${output.size}__${safeName(File(entry.name).name)}")
                 zip.getInputStream(entry).use { input ->
                     FileOutputStream(target).use { out ->
                         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -481,6 +516,19 @@ class MainActivity : ComponentActivity() {
         }
         archive.delete()
         return output
+    }
+
+    private fun inferSplitName(fileName: String): String? {
+        val raw = File(fileName).name.removeSuffix(".apk")
+        // XAPK обычно добавляет числовой идентификатор после имени split:
+        // config.arm64_v8a-90000224.apk -> config.arm64_v8a
+        val normalized = raw.replace(Regex("-[0-9]{5,}$"), "")
+        return when {
+            normalized.startsWith("split_config.", ignoreCase = true) -> normalized.removePrefix("split_")
+            normalized.startsWith("config.", ignoreCase = true) -> normalized
+            normalized.startsWith("split_", ignoreCase = true) -> normalized.removePrefix("split_")
+            else -> null
+        }
     }
 
     private fun safeName(value: String): String =
