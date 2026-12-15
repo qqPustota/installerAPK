@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
                     .onFailure { message = "Android не открыл настройки доступа: \${it.localizedMessage}" }
             }
         } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
-            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != AndroidPackageManager.PERMISSION_GRANTED) {
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             storagePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
         } else {
             scanAllStorage()
