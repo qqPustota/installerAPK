@@ -3,6 +3,10 @@ package com.qqpustota.apkinstaller
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,7 +26,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
+import java.util.zip.ZipFile
 
 data class PackageFile(val name: String, val uri: Uri, val size: Long, val extension: String)
 
@@ -30,11 +41,15 @@ class MainActivity : ComponentActivity() {
     private var selectedTree by mutableStateOf<Uri?>(null)
     private var packageFiles by mutableStateOf<List<PackageFile>>(emptyList())
     private var message by mutableStateOf("Выберите папку, чтобы найти установочные файлы")
+    private var installing by mutableStateOf(false)
+
     private val treePicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            contentResolver.takePersistableUriPermission(
-                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
             selectedTree = uri
             scan(uri)
         }
@@ -47,6 +62,7 @@ class MainActivity : ComponentActivity() {
                 InstallerScreen(
                     files = packageFiles,
                     status = message,
+                    busy = installing,
                     onChooseFolder = { treePicker.launch(null) },
                     onRefresh = { selectedTree?.let(::scan) },
                     onInstall = ::install
@@ -68,7 +84,7 @@ class MainActivity : ComponentActivity() {
                 if (file.isDirectory) walk(file, depth + 1)
                 else {
                     val ext = file.name?.substringAfterLast('.', "")?.lowercase(Locale.ROOT) ?: ""
-                    if (ext in setOf("apk", "xapk", "apkm", "apks", "apkx", "apk+")) {
+                    if (ext in SUPPORTED_EXTENSIONS) {
                         found += PackageFile(file.name ?: "Без имени", file.uri, file.length(), ext)
                     }
                 }
@@ -77,29 +93,163 @@ class MainActivity : ComponentActivity() {
         runCatching { DocumentFile.fromTreeUri(this, tree)?.let { walk(it, 0) } }
             .onFailure { message = "Не удалось просканировать папку: ${it.localizedMessage}" }
         packageFiles = found.sortedBy { it.name.lowercase(Locale.ROOT) }
-        if (found.isEmpty()) message = "Поддерживаемые файлы не найдены"
-        else message = "Найдено пакетов: ${found.size}"
+        message = if (found.isEmpty()) "Поддерживаемые файлы не найдены" else "Найдено пакетов: ${found.size}"
     }
 
     private fun install(file: PackageFile) {
-        if (file.extension != "apk") {
-            message = "Архивный пакет обнаружен. Поддержка распаковки и установки split-компонентов ещё не подключена."
+        if (installing) return
+        if (!packageManager.canRequestPackageInstalls()) {
+            message = "Разрешите установку неизвестных приложений для APK Installer и повторите попытку"
+            runCatching {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                    data = Uri.parse("package:$packageName")
+                })
+            }.onFailure { message = "Не удалось открыть настройки разрешения: ${it.localizedMessage}" }
             return
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(file.uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+        installing = true
+        message = "Подготовка пакета…"
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { installPackage(file) }
+            }
+            installing = false
+            result.onSuccess { count ->
+                message = "Пакет передан системному установщику ($count APK). Подтвердите установку."
+            }.onFailure {
+                message = "Ошибка установки: ${it.message ?: "неизвестная ошибка"}"
+            }
         }
-        runCatching { startActivity(intent) }
-            .onFailure { message = "Не удалось открыть установщик Android: ${it.localizedMessage}" }
+    }
+
+    private fun installPackage(file: PackageFile): Int {
+        val tempDir = File(cacheDir, "install_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            val apkFiles = if (file.extension == "apk") {
+                listOf(copyUriToFile(file.uri, File(tempDir, safeName(file.name))))
+            } else {
+                extractApks(file.uri, tempDir)
+            }
+
+            require(apkFiles.isNotEmpty()) {
+                "В архиве не найдено ни одного APK. Возможно, формат не поддерживается или файл повреждён."
+            }
+            require(apkFiles.size <= MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
+
+            val inspected = apkFiles.map { apk ->
+                val info = packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_ACTIVITIES)
+                    ?: throw IllegalArgumentException("Файл ${apk.name} не является корректным APK.")
+                val appInfo = info.applicationInfo
+                appInfo.sourceDir = apk.absolutePath
+                appInfo.publicSourceDir = apk.absolutePath
+                ApkPart(apk, info.packageName, appInfo.splitName)
+            }
+            val packageNames = inspected.map { it.packageName }.distinct()
+            require(packageNames.size == 1) {
+                "Архив содержит APK разных приложений. Установите каждый пакет отдельно."
+            }
+            val baseApks = inspected.filter { it.splitName.isNullOrBlank() }
+            require(baseApks.size == 1) {
+                "Не удалось однозначно определить основной APK (base). Архив неполный или имеет неподдерживаемую структуру."
+            }
+
+            val ordered = baseApks + inspected.filterNot { it.splitName.isNullOrBlank() }
+            val installer = packageManager.packageInstaller
+            val totalBytes = ordered.sumOf { it.file.length() }
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setSize(totalBytes)
+                setAppPackageName(packageNames.single())
+            }
+            val sessionId = installer.createSession(params)
+            try {
+                installer.openSession(sessionId).use { session ->
+                    ordered.forEachIndexed { index, part ->
+                        val entryName = if (part.splitName.isNullOrBlank()) "base.apk" else safeName(part.splitName) + ".apk"
+                        part.file.inputStream().use { input ->
+                            session.openWrite(entryName, 0, part.file.length()).use { output ->
+                                input.copyTo(output)
+                                session.fsync(output)
+                            }
+                        }
+                    }
+                    val callbackIntent = Intent(this, InstallStatusReceiver::class.java).apply {
+                        action = InstallStatusReceiver.ACTION_INSTALL_COMMIT
+                    }
+                    val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                        if (android.os.Build.VERSION.SDK_INT >= 31) android.app.PendingIntent.FLAG_MUTABLE else 0
+                    val pending = android.app.PendingIntent.getBroadcast(
+                        this, sessionId, callbackIntent, flags
+                    )
+                    session.commit(pending.intentSender)
+                }
+            } catch (error: Throwable) {
+                runCatching { installer.abandonSession(sessionId) }
+                throw error
+            }
+            return ordered.size
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun copyUriToFile(uri: Uri, target: File): File {
+        contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(target).use { output -> input.copyTo(output) }
+        } ?: throw IllegalArgumentException("Не удалось прочитать выбранный файл.")
+        require(target.length() > 0) { "Выбранный файл пуст." }
+        return target
+    }
+
+    private fun extractApks(uri: Uri, directory: File): List<File> {
+        val archive = File(directory, "package_archive.zip")
+        copyUriToFile(uri, archive)
+        val output = mutableListOf<File>()
+        var total = 0L
+        ZipFile(archive).use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory || !entry.name.lowercase(Locale.ROOT).endsWith(".apk")) continue
+                require(output.size < MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
+                val target = File(directory, "part_${output.size}.apk")
+                zip.getInputStream(entry).use { input ->
+                    FileOutputStream(target).use { out ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            require(total <= MAX_EXTRACTED_BYTES) { "Распакованный пакет превышает допустимый размер." }
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                }
+                if (target.length() > 0) output += target else target.delete()
+            }
+        }
+        archive.delete()
+        return output
+    }
+
+    private fun safeName(value: String): String =
+        value.replace(Regex("[^A-Za-z0-9_.-]"), "_").take(100).ifBlank { "package" }
+
+    companion object {
+        private val SUPPORTED_EXTENSIONS = setOf("apk", "xapk", "apkm", "apks", "apkx")
+        private const val MAX_APK_COUNT = 100
+        private const val MAX_EXTRACTED_BYTES = 2L * 1024L * 1024L * 1024L
     }
 }
+
+private data class ApkPart(val file: File, val packageName: String, val splitName: String?)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun InstallerScreen(
     files: List<PackageFile>,
     status: String,
+    busy: Boolean,
     onChooseFolder: () -> Unit,
     onRefresh: () -> Unit,
     onInstall: (PackageFile) -> Unit
@@ -110,16 +260,16 @@ private fun InstallerScreen(
         topBar = {
             TopAppBar(
                 title = { Text("APK Installer") },
-                actions = { IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, "Обновить список") } }
+                actions = { IconButton(onClick = onRefresh, enabled = !busy) { Icon(Icons.Default.Refresh, "Обновить список") } }
             )
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(12.dp))
             Text("Установочные пакеты", style = MaterialTheme.typography.headlineSmall)
-            Text("Найди APK и пакетные архивы в выбранной папке", style = MaterialTheme.typography.bodyMedium)
+            Text("APK, XAPK, APKM, APKS и APKX", style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(16.dp))
-            FilledTonalButton(onClick = onChooseFolder, modifier = Modifier.fillMaxWidth()) {
+            FilledTonalButton(onClick = onChooseFolder, modifier = Modifier.fillMaxWidth(), enabled = !busy) {
                 Icon(Icons.Default.FolderOpen, null)
                 Spacer(Modifier.width(8.dp))
                 Text("Выбрать папку для сканирования")
@@ -130,9 +280,11 @@ private fun InstallerScreen(
                 modifier = Modifier.fillMaxWidth(),
                 leadingIcon = { Icon(Icons.Default.Search, null) },
                 placeholder = { Text("Поиск файлов") },
-                singleLine = true
+                singleLine = true,
+                enabled = !busy
             )
             Spacer(Modifier.height(12.dp))
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(status, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
             Spacer(Modifier.height(8.dp))
             if (filtered.isEmpty()) {
@@ -146,7 +298,7 @@ private fun InstallerScreen(
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
                     items(filtered, key = { it.uri.toString() }) { file ->
-                        Card(Modifier.fillMaxWidth().clickable { onInstall(file) }) {
+                        Card(Modifier.fillMaxWidth().clickable(enabled = !busy) { onInstall(file) }) {
                             Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Default.InstallMobile, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
                                 Spacer(Modifier.width(12.dp))
@@ -154,7 +306,7 @@ private fun InstallerScreen(
                                     Text(file.name, style = MaterialTheme.typography.titleSmall, maxLines = 2)
                                     Text("${file.extension.uppercase(Locale.ROOT)} • ${formatSize(file.size)}", style = MaterialTheme.typography.bodySmall)
                                 }
-                                TextButton(onClick = { onInstall(file) }) { Text("Открыть") }
+                                TextButton(onClick = { onInstall(file) }, enabled = !busy) { Text("Установить") }
                             }
                         }
                     }
