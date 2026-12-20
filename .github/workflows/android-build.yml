@@ -2,7 +2,7 @@ name: Android build
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feature/universal-split-installer ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
