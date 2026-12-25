@@ -265,14 +265,15 @@ class MainActivity : ComponentActivity() {
             val result = withContext(Dispatchers.IO) { runCatching { installPackage(file) } }
             installing = false
             result.onSuccess { count ->
-                message = "Подготовлено APK-компонентов: $count. Ожидается подтверждение Android."
+                message = "Подготовлено APK-компонентов: ${count.installableApks}. Ожидается подтверждение Android." +
+                    if (count.skippedAssetPacks > 0) " Пропущено ресурсных APK-пакетов: ${count.skippedAssetPacks}; Android не распознаёт их как устанавливаемые компоненты." else ""
             }.onFailure {
                 message = "Не удалось подготовить установку: ${it.message ?: "неизвестная ошибка"}"
             }
         }
     }
 
-    private fun installPackage(file: PackageFile): Int {
+    private fun installPackage(file: PackageFile): InstallPreparationResult {
         val tempDir = File(cacheDir, "install_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             val apkFiles = if (file.extension == "apk") {
@@ -286,14 +287,31 @@ class MainActivity : ComponentActivity() {
             }
             require(apkFiles.size <= MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
 
-            val inspected = apkFiles.map { apk ->
+            var skippedAssetPacks = 0
+            val inspected = apkFiles.mapNotNull { apk ->
                 val info = packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_ACTIVITIES)
-                    ?: throw IllegalArgumentException("Файл ${apk.name} не является корректным APK.")
+                if (info == null) {
+                    val lowerName = apk.name.lowercase(Locale.ROOT)
+                    val isAssetPayload = lowerName.contains("assetpack") ||
+                        lowerName.contains("asset_pack") ||
+                        lowerName.contains("unitydata")
+                    if (isAssetPayload) {
+                        skippedAssetPacks++
+                        return@mapNotNull null
+                    }
+                    throw IllegalArgumentException(
+                        "Не удалось распознать ${apk.name} как устанавливаемый APK-компонент. " +
+                            "Файл не является base APK или корректным split APK."
+                    )
+                }
                 info.applicationInfo?.let { appInfo ->
                     appInfo.sourceDir = apk.absolutePath
                     appInfo.publicSourceDir = apk.absolutePath
                 }
                 ApkPart(apk, info.packageName, info.splitNames?.firstOrNull())
+            }
+            require(inspected.isNotEmpty()) {
+                "В архиве есть только дополнительные ресурсные файлы, но не найден основной APK приложения."
             }
             val packageNames = inspected.map { it.packageName }.distinct()
             require(packageNames.size == 1) {
@@ -339,7 +357,7 @@ class MainActivity : ComponentActivity() {
                 runCatching { installer.abandonSession(sessionId) }
                 throw error
             }
-            return ordered.size
+            return InstallPreparationResult(ordered.size, skippedAssetPacks)
         } finally {
             tempDir.deleteRecursively()
         }
@@ -364,7 +382,8 @@ class MainActivity : ComponentActivity() {
                 val entry = entries.nextElement()
                 if (entry.isDirectory || !entry.name.lowercase(Locale.ROOT).endsWith(".apk")) continue
                 require(output.size < MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
-                val target = File(directory, "part_${output.size}.apk")
+                val originalName = entry.name.substringAfterLast('/').ifBlank { "component.apk" }
+                val target = File(directory, "part_${output.size}_${safeName(originalName)}")
                 zip.getInputStream(entry).use { input ->
                     FileOutputStream(target).use { out ->
                         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -399,6 +418,8 @@ class MainActivity : ComponentActivity() {
 }
 
 private data class ApkPart(val file: File, val packageName: String, val splitName: String?)
+
+private data class InstallPreparationResult(val installableApks: Int, val skippedAssetPacks: Int)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
