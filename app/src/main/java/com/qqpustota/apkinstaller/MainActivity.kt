@@ -265,8 +265,7 @@ class MainActivity : ComponentActivity() {
             val result = withContext(Dispatchers.IO) { runCatching { installPackage(file) } }
             installing = false
             result.onSuccess { count ->
-                message = "Подготовлено APK-компонентов: ${count.installableApks}. Ожидается подтверждение Android." +
-                    if (count.skippedAssetPacks > 0) " Пропущено ресурсных APK-пакетов: ${count.skippedAssetPacks}; Android не распознаёт их как устанавливаемые компоненты." else ""
+                message = "Подготовлено компонентов: ${count.installableApks}, включая ресурсные пакеты Unity: ${count.assetPacksIncluded}. Ожидается подтверждение Android."
             }.onFailure {
                 message = "Не удалось подготовить установку: ${it.message ?: "неизвестная ошибка"}"
             }
@@ -276,46 +275,48 @@ class MainActivity : ComponentActivity() {
     private fun installPackage(file: PackageFile): InstallPreparationResult {
         val tempDir = File(cacheDir, "install_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
-            val apkFiles = if (file.extension == "apk") {
-                listOf(copyUriToFile(file.uri, File(tempDir, "selected.apk")))
+            val components = if (file.extension == "apk") {
+                val apk = copyUriToFile(file.uri, File(tempDir, "selected.apk"))
+                listOf(ExtractedApk(apk, "", null, false))
             } else {
                 extractApks(file.uri, tempDir)
             }
 
-            require(apkFiles.isNotEmpty()) {
-                "В архиве не найдено ни одного APK. Возможно, формат не поддерживается или файл повреждён."
+            require(components.isNotEmpty()) {
+                "В архиве не найдено ни одного APK-компонента. Возможно, файл повреждён или формат не поддерживается."
             }
-            require(apkFiles.size <= MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
+            require(components.size <= MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
 
-            var skippedAssetPacks = 0
-            val inspected = apkFiles.mapNotNull { apk ->
-                val info = packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_ACTIVITIES)
+            val inspected = components.map { component ->
+                val info = packageManager.getPackageArchiveInfo(
+                    component.file.absolutePath,
+                    PackageManager.GET_ACTIVITIES
+                )
                 if (info == null) {
-                    val lowerName = apk.name.lowercase(Locale.ROOT)
-                    val isAssetPayload = lowerName.contains("assetpack") ||
-                        lowerName.contains("asset_pack") ||
-                        lowerName.contains("unitydata")
-                    if (isAssetPayload) {
-                        skippedAssetPacks++
-                        return@mapNotNull null
+                    require(component.splitName != null && component.packageName.isNotBlank()) {
+                        "Не удалось распознать ${component.file.name} как APK. В архиве отсутствуют метаданные split-компонента."
                     }
-                    throw IllegalArgumentException(
-                        "Не удалось распознать ${apk.name} как устанавливаемый APK-компонент. " +
-                            "Файл не является base APK или корректным split APK."
+                    // Play Asset Delivery APKs have dist:type=\"asset-pack\" and are not
+                    // exposed by getPackageArchiveInfo as ordinary installable APKs.
+                    ApkPart(component.file, component.packageName, component.splitName, component.isAssetPack)
+                } else {
+                    info.applicationInfo?.let { appInfo ->
+                        appInfo.sourceDir = component.file.absolutePath
+                        appInfo.publicSourceDir = component.file.absolutePath
+                    }
+                    val split = info.splitNames?.firstOrNull() ?: component.splitName
+                    ApkPart(
+                        component.file,
+                        info.packageName,
+                        split,
+                        component.isAssetPack || (split?.contains("assetpack", ignoreCase = true) == true)
                     )
                 }
-                info.applicationInfo?.let { appInfo ->
-                    appInfo.sourceDir = apk.absolutePath
-                    appInfo.publicSourceDir = apk.absolutePath
-                }
-                ApkPart(apk, info.packageName, info.splitNames?.firstOrNull())
             }
-            require(inspected.isNotEmpty()) {
-                "В архиве есть только дополнительные ресурсные файлы, но не найден основной APK приложения."
-            }
+
             val packageNames = inspected.map { it.packageName }.distinct()
             require(packageNames.size == 1) {
-                "Архив содержит APK разных приложений. Установите каждый пакет отдельно."
+                "Архив содержит компоненты разных приложений. Установите каждый пакет отдельно."
             }
             val baseApks = inspected.filter { it.splitName.isNullOrBlank() }
             require(baseApks.size == 1) {
@@ -323,7 +324,7 @@ class MainActivity : ComponentActivity() {
             }
             val splitNames = inspected.filterNot { it.splitName.isNullOrBlank() }.map { it.splitName!! }
             require(splitNames.distinct().size == splitNames.size) {
-                "В архиве обнаружены повторяющиеся split-компоненты APK."
+                "В архиве обнаружены повторяющиеся split-компоненты."
             }
 
             val ordered = baseApks + inspected.filterNot { it.splitName.isNullOrBlank() }
@@ -337,7 +338,11 @@ class MainActivity : ComponentActivity() {
             try {
                 installer.openSession(sessionId).use { session ->
                     ordered.forEach { part ->
-                        val entryName = if (part.splitName.isNullOrBlank()) "base.apk" else safeName(part.splitName) + ".apk"
+                        val entryName = if (part.splitName.isNullOrBlank()) {
+                            "base.apk"
+                        } else {
+                            safeName(part.splitName) + ".apk"
+                        }
                         part.file.inputStream().use { input ->
                             session.openWrite(entryName, 0, part.file.length()).use { output ->
                                 input.copyTo(output)
@@ -349,7 +354,7 @@ class MainActivity : ComponentActivity() {
                         action = InstallStatusReceiver.ACTION_INSTALL_COMMIT
                     }
                     val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
-                        if (android.os.Build.VERSION.SDK_INT >= 31) android.app.PendingIntent.FLAG_MUTABLE else 0
+                        if (Build.VERSION.SDK_INT >= 31) android.app.PendingIntent.FLAG_MUTABLE else 0
                     val pending = android.app.PendingIntent.getBroadcast(this, sessionId, callbackIntent, flags)
                     session.commit(pending.intentSender)
                 }
@@ -357,7 +362,10 @@ class MainActivity : ComponentActivity() {
                 runCatching { installer.abandonSession(sessionId) }
                 throw error
             }
-            return InstallPreparationResult(ordered.size, skippedAssetPacks)
+            return InstallPreparationResult(
+                ordered.size,
+                ordered.count { it.isAssetPack }
+            )
         } finally {
             tempDir.deleteRecursively()
         }
@@ -371,18 +379,39 @@ class MainActivity : ComponentActivity() {
         return target
     }
 
-    private fun extractApks(uri: Uri, directory: File): List<File> {
+    private fun extractApks(uri: Uri, directory: File): List<ExtractedApk> {
         val archive = File(directory, "package_archive.zip")
         copyUriToFile(uri, archive)
-        val output = mutableListOf<File>()
+        val output = mutableListOf<ExtractedApk>()
         var total = 0L
         ZipFile(archive).use { zip ->
+            val xapkManifest = zip.getEntry("manifest.json")?.let { entry ->
+                zip.getInputStream(entry).bufferedReader().use { reader ->
+                    org.json.JSONObject(reader.readText())
+                }
+            }
+            val packageName = xapkManifest?.optString("package_name").orEmpty()
+            val splitIds = mutableMapOf<String, String>()
+            xapkManifest?.optJSONArray("split_apks")?.let { splits ->
+                for (index in 0 until splits.length()) {
+                    val split = splits.optJSONObject(index) ?: continue
+                    val fileName = split.optString("file")
+                    val splitId = split.optString("id")
+                    if (fileName.isNotBlank() && splitId.isNotBlank()) {
+                        splitIds[fileName.substringAfterLast('/')] = splitId
+                    }
+                }
+            }
+
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 if (entry.isDirectory || !entry.name.lowercase(Locale.ROOT).endsWith(".apk")) continue
                 require(output.size < MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
                 val originalName = entry.name.substringAfterLast('/').ifBlank { "component.apk" }
+                val splitId = splitIds[originalName]
+                val isBase = splitId == "base" || originalName.equals("base.apk", ignoreCase = true) ||
+                    originalName.equals("${packageName}.apk", ignoreCase = true)
                 val target = File(directory, "part_${output.size}_${safeName(originalName)}")
                 zip.getInputStream(entry).use { input ->
                     FileOutputStream(target).use { out ->
@@ -391,12 +420,24 @@ class MainActivity : ComponentActivity() {
                             val read = input.read(buffer)
                             if (read < 0) break
                             total += read
-                            require(total <= MAX_EXTRACTED_BYTES) { "Распакованный пакет превышает допустимый размер." }
+                            require(total <= MAX_EXTRACTED_BYTES) {
+                                "Распакованный пакет превышает допустимый размер."
+                            }
                             out.write(buffer, 0, read)
                         }
                     }
                 }
-                if (target.length() > 0) output += target else target.delete()
+                if (target.length() > 0) {
+                    output += ExtractedApk(
+                        target,
+                        packageName,
+                        splitId?.takeUnless { it == "base" },
+                        splitId?.contains("assetpack", ignoreCase = true) == true ||
+                            originalName.contains("assetpack", ignoreCase = true)
+                    )
+                } else {
+                    target.delete()
+                }
             }
         }
         archive.delete()
@@ -417,9 +458,21 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class ApkPart(val file: File, val packageName: String, val splitName: String?)
+private data class ExtractedApk(
+    val file: File,
+    val packageName: String,
+    val splitName: String?,
+    val isAssetPack: Boolean
+)
 
-private data class InstallPreparationResult(val installableApks: Int, val skippedAssetPacks: Int)
+private data class ApkPart(
+    val file: File,
+    val packageName: String,
+    val splitName: String?,
+    val isAssetPack: Boolean
+)
+
+private data class InstallPreparationResult(val installableApks: Int, val assetPacksIncluded: Int)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
