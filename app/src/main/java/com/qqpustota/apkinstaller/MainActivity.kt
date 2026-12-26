@@ -403,30 +403,51 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val entries = zip.entries()
-            while (entries.hasMoreElements()) {
-                val entry = entries.nextElement()
-                if (entry.isDirectory || !entry.name.lowercase(Locale.ROOT).endsWith(".apk")) continue
+            val apkEntries = zip.entries().asSequence()
+                .filter { !it.isDirectory && it.name.lowercase(Locale.ROOT).endsWith(".apk") }
+                .toList()
+            val supportedAbiTokens = Build.SUPPORTED_ABIS.map { it.replace('-', '_') }
+            val availableAbiTokens = supportedAbiTokens.filter { token ->
+                apkEntries.any { it.name.substringAfterLast('/').contains("config.$token", ignoreCase = true) }
+            }
+            val selectedAbiToken = availableAbiTokens.firstOrNull()
+
+            for (entry in apkEntries) {
                 require(output.size < MAX_APK_COUNT) { "В архиве слишком много APK-компонентов." }
                 val originalName = entry.name.substringAfterLast('/').ifBlank { "component.apk" }
+                val entryAbi = supportedAbiTokens.firstOrNull { token ->
+                    originalName.contains("config.$token", ignoreCase = true)
+                }
+                if (entryAbi != null && selectedAbiToken != null && entryAbi != selectedAbiToken) {
+                    continue
+                }
+
                 val splitId = splitIds[originalName]
-                val isBase = splitId == "base" || originalName.equals("base.apk", ignoreCase = true) ||
-                    originalName.equals("${packageName}.apk", ignoreCase = true)
                 val target = File(directory, "part_${output.size}_${safeName(originalName)}")
-                zip.getInputStream(entry).use { input ->
-                    FileOutputStream(target).use { out ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            total += read
-                            require(total <= MAX_EXTRACTED_BYTES) {
-                                "Распакованный пакет превышает допустимый размер."
+                try {
+                    zip.getInputStream(entry).use { input ->
+                        FileOutputStream(target).use { out ->
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                require(total <= MAX_EXTRACTED_BYTES) {
+                                    "Распакованный пакет превышает допустимый размер."
+                                }
+                                out.write(buffer, 0, read)
                             }
-                            out.write(buffer, 0, read)
                         }
                     }
+                } catch (error: java.io.IOException) {
+                    target.delete()
+                    throw IllegalArgumentException(
+                        "Архив XAPK повреждён: не удалось распаковать компонент '$originalName'. " +
+                            "Повторно скачайте файл из надёжного источника.",
+                        error
+                    )
                 }
+
                 if (target.length() > 0) {
                     output += ExtractedApk(
                         target,
