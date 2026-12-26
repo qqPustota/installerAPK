@@ -452,7 +452,7 @@ class MainActivity : ComponentActivity() {
                 if (target.length() > 0) {
                     output += ExtractedApk(
                         target,
-                        packageName,
+                        manifestPackageName,
                         splitId?.takeUnless { it == "base" },
                         splitId?.contains("assetpack", ignoreCase = true) == true ||
                             originalName.contains("assetpack", ignoreCase = true)
@@ -462,8 +462,36 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+        // Recover omitted XAPK metadata from the base APK and conventional ABI filenames.
+        val basePackageName = output.firstNotNullOfOrNull { part ->
+            val originalName = part.file.name.replaceFirst(Regex("^part_\\d+_"), "")
+            if (inferSplitName(originalName) != null || originalName.contains("assetpack", true)) null
+            else runCatching {
+                packageManager.getPackageArchiveInfo(part.file.absolutePath, 0)?.packageName
+            }.getOrNull()
+        }.orEmpty()
+        val resolvedPackageName = manifestPackageName.ifBlank { basePackageName }
+        for (index in output.indices) {
+            val part = output[index]
+            val originalName = part.file.name.replaceFirst(Regex("^part_\\d+_"), "")
+            output[index] = part.copy(
+                packageName = part.packageName.ifBlank { resolvedPackageName },
+                splitName = part.splitName ?: inferSplitName(originalName)
+            )
+        }
+
         archive.delete()
         return output
+    }
+
+    private fun inferSplitName(fileName: String): String? {
+        val name = fileName.substringAfterLast('/').removeSuffix(".apk")
+        val match = Regex(
+            "^(config\\.(?:arm64_v8a|armeabi_v7a|armeabi|x86_64|x86))(?:[-_].*)?$",
+            RegexOption.IGNORE_CASE
+        ).matchEntire(name)
+        return match?.groupValues?.get(1)
     }
 
     private fun safeName(value: String): String =
