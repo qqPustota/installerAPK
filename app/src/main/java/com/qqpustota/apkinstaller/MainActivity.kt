@@ -390,7 +390,8 @@ class MainActivity : ComponentActivity() {
                     org.json.JSONObject(reader.readText())
                 }
             }
-            val packageName = xapkManifest?.optString("package_name").orEmpty()
+            val manifestPackageName = xapkManifest?.optString("package_name")
+                ?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
             val splitIds = mutableMapOf<String, String>()
             xapkManifest?.optJSONArray("split_apks")?.let { splits ->
                 for (index in 0 until splits.length()) {
