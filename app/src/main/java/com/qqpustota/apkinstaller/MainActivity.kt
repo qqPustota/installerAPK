@@ -384,13 +384,14 @@ class MainActivity : ComponentActivity() {
         copyUriToFile(uri, archive)
         val output = mutableListOf<ExtractedApk>()
         var total = 0L
+        var manifestPackageName = ""
         ZipFile(archive).use { zip ->
             val xapkManifest = zip.getEntry("manifest.json")?.let { entry ->
                 zip.getInputStream(entry).bufferedReader().use { reader ->
                     org.json.JSONObject(reader.readText())
                 }
             }
-            val manifestPackageName = xapkManifest?.optString("package_name")
+            manifestPackageName = xapkManifest?.optString("package_name")
                 ?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
             val splitIds = mutableMapOf<String, String>()
             xapkManifest?.optJSONArray("split_apks")?.let { splits ->
